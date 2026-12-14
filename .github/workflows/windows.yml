@@ -26,7 +26,25 @@ jobs:
           $office = Join-Path $env:ProgramFiles 'LibreOffice'
           $editor = Join-Path $env:RUNNER_TEMP 'rcedit-x64.exe'
           Invoke-WebRequest -UseBasicParsing 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe' -OutFile $editor
-          & ./source/desktop/build-windows.ps1 -LibreOfficeRuntime $office -ResourceEditor $editor
+          $electronVersion = (Get-Content ./source/desktop/package.json -Raw | ConvertFrom-Json).devDependencies.electron
+          $electronName = "electron-v$electronVersion-win32-x64.zip"
+          $releaseUrl = "https://github.com/electron/electron/releases/download/v$electronVersion"
+          $electronZip = Join-Path $env:RUNNER_TEMP $electronName
+          Invoke-WebRequest -UseBasicParsing "$releaseUrl/$electronName" -OutFile $electronZip
+          $checksums = (Invoke-WebRequest -UseBasicParsing "$releaseUrl/SHASUMS256.txt").Content
+          $checksumLine = ($checksums -split '\r?\n' | Where-Object { $_.Trim().EndsWith($electronName) })
+          if (!$checksumLine -or ((Get-FileHash $electronZip).Hash -ine ($checksumLine -split '\s+')[0])) { throw 'Electron archive checksum mismatch.' }
+          $electronDist = Join-Path $env:RUNNER_TEMP 'IA Electron x64'
+          Expand-Archive -LiteralPath $electronZip -DestinationPath $electronDist
+          $env:IA_ELECTRON_DIST = $electronDist
+          $buildScript = './source/desktop/build-windows.ps1'
+          $script = Get-Content $buildScript -Raw
+          $script = $script.Replace("  Run 'npm.cmd' @('ci')", '')
+          $old = "'node_modules" + [char]92 + 'electron' + [char]92 + 'dist' + [char]92 + "*'"
+          if (!$script.Contains($old)) { throw 'Electron runtime copy rule not found.' }
+          $script = $script.Replace($old, '(Join-Path $env:IA_ELECTRON_DIST ''*'')')
+          Set-Content -LiteralPath $buildScript -Value $script -Encoding UTF8
+          & $buildScript -LibreOfficeRuntime $office -ResourceEditor $editor
           $build = Get-ChildItem ./source/desktop -Directory -Filter 'windows-build-*' | Select-Object -First 1
           & ./source/desktop/package-windows.ps1 -Distribution (Join-Path $build.FullName 'Migration ZIP')
           $extracted = Get-ChildItem $build.FullName -Directory -Filter 'extracted-check-*' | Select-Object -First 1
