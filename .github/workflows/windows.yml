@@ -54,7 +54,37 @@ jobs:
           Set-Content -LiteralPath $buildScript -Value $script -Encoding UTF8
           & $buildScript -LibreOfficeRuntime $office -ResourceEditor $editor
           $build = Get-ChildItem ./source/desktop -Directory -Filter 'windows-build-*' | Select-Object -First 1
-          & ./source/desktop/package-windows.ps1 -Distribution (Join-Path $build.FullName 'Migration ZIP')
+          $python = Join-Path $build.FullName 'venv/Scripts/python.exe'
+          @'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+          import zipfile
+
+          def sha(path):
+              with path.open('rb') as stream:
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+          build = Path(sys.argv[1])
+          root = build / 'Migration ZIP'
+          files = sorted(path for path in root.rglob('*') if path.is_file())
+          manifest = {path.relative_to(root).as_posix(): sha(path) for path in files}
+          (root / 'PACKAGE_MANIFEST.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+          archive = build / 'Migration ZIP.zip'
+          with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=3) as output:
+              for path in sorted(root.rglob('*')):
+                  if path.is_file():
+                      output.write(path, path.relative_to(build).as_posix())
+          extracted = build / 'extracted-check-final'
+          with zipfile.ZipFile(archive) as package:
+              package.extractall(extracted)
+          for name, expected in manifest.items():
+              assert sha(extracted / root.name / name) == expected, name
+          print(f'Verified {len(manifest)} files after extracting {archive.name}; {archive.stat().st_size} bytes')
+          (build / 'Migration ZIP.zip.sha256').write_text(sha(archive) + '  Migration ZIP.zip\n', encoding='ascii')
+          '@ | & $python - $build.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging integrity check failed.' }
           $extracted = Get-ChildItem $build.FullName -Directory -Filter 'extracted-check-*' | Select-Object -First 1
           $app = Join-Path $extracted.FullName 'Migration ZIP'
           $python = Join-Path $build.FullName 'venv/Scripts/python.exe'
