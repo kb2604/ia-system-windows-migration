@@ -1,0 +1,59 @@
+name: Windows migration
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build and verify the Windows package
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive -LiteralPath clean-build-source.zip -DestinationPath source
+          choco install libreoffice -y --no-progress
+          if ($LASTEXITCODE -notin @(0,1641,3010)) { throw 'LibreOffice installation failed.' }
+          $office = Join-Path $env:ProgramFiles 'LibreOffice'
+          $editor = Join-Path $env:RUNNER_TEMP 'rcedit-x64.exe'
+          Invoke-WebRequest -UseBasicParsing 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe' -OutFile $editor
+          & ./source/desktop/build-windows.ps1 -LibreOfficeRuntime $office -ResourceEditor $editor
+          $build = Get-ChildItem ./source/desktop -Directory -Filter 'windows-build-*' | Select-Object -First 1
+          & ./source/desktop/package-windows.ps1 -Distribution (Join-Path $build.FullName 'Migration ZIP')
+          $extracted = Get-ChildItem $build.FullName -Directory -Filter 'extracted-check-*' | Select-Object -First 1
+          $app = Join-Path $extracted.FullName 'Migration ZIP'
+          $python = Join-Path $build.FullName 'venv/Scripts/python.exe'
+          $env:IA_LIBREOFFICE_PATH = Join-Path $app 'resources/libreoffice/program/soffice.exe'
+          & $python ./source/desktop/smoke_backend.py --backend (Join-Path $app 'resources/backend/ia-backend.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted backend smoke test failed.' }
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Migration Windows smoke'
+          $process = Start-Process -FilePath (Join-Path $app 'IA System.exe') -PassThru
+          try {
+            $db = Join-Path $env:LOCALAPPDATA 'IA System/engagement-data/outcome01.sqlite3'
+            for ($i=0; $i -lt 45 -and !(Test-Path $db); $i++) {
+              if ($process.HasExited) { throw 'Electron exited before creating its local database.' }
+              Start-Sleep -Seconds 1
+            }
+            if (!(Test-Path $db)) { throw 'Electron did not start its packaged backend.' }
+            Write-Host 'Packaged Electron started its backend and initialised a separate local database.'
+          } finally {
+            if (!$process.HasExited) { if (!$process.CloseMainWindow() -or !$process.WaitForExit(15000)) { Stop-Process -Id $process.Id -Force } }
+          }
+          New-Item result -ItemType Directory | Out-Null
+          Copy-Item (Join-Path $build.FullName 'Migration ZIP.zip') result
+          Copy-Item (Join-Path $build.FullName 'Migration ZIP.zip.sha256') result
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Migration ZIP
+          path: result/*
+          compression-level: 0
+          if-no-files-found: error
